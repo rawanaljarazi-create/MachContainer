@@ -50,15 +50,15 @@ struct ExpandableAppsSection: View {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Text(app.displayName)
-                                    .font(.subheadline.weight(.semibold))
+                                    .font(.body.weight(.semibold))
                                     .foregroundStyle(.primary)
                                 Text("v\(app.version)")
-                                    .font(.caption2.monospacedDigit())
+                                    .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
                             HStack(spacing: 6) {
                                 Text(app.bundleIdentifier)
-                                    .font(.caption2.monospaced())
+                                    .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                 if app.isArm64eOnly {
@@ -75,23 +75,29 @@ struct ExpandableAppsSection: View {
                             onInspectApp(app)
                         } label: {
                             Image(systemName: "doc.text.magnifyingglass")
-                                .font(.subheadline)
+                                .font(.body)
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.regular)
                         .accessibilityLabel("Inspect \(app.displayName)")
 
                         Button {
                             onLaunchApp(app)
                         } label: {
-                            Label("Open", systemImage: "play.fill")
-                                .font(.caption.weight(.semibold))
+                            HStack(spacing: 5) {
+                                Image(systemName: "play.fill")
+                                    .foregroundStyle(.white)
+                                Text("Open")
+                                    .foregroundStyle(.white)
+                            }
+                            .font(.subheadline.weight(.semibold))
                         }
                         .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .tint(.blue)
+                        .controlSize(.regular)
                         .disabled(isBusy || app.isArm64eOnly)
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 6)
                 }
             }
         } label: {
@@ -123,8 +129,8 @@ struct ExpandableAppsSection: View {
             Image(uiImage: uiImage)
                 .resizable()
                 .scaledToFill()
-                .frame(width: 40, height: 40)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .frame(width: 52, height: 52)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         } else {
             placeholderIcon
         }
@@ -135,9 +141,9 @@ struct ExpandableAppsSection: View {
 
     private var placeholderIcon: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(Color.accentColor.opacity(0.15))
-                .frame(width: 40, height: 40)
+                .frame(width: 52, height: 52)
             Image(systemName: "app.fill")
                 .font(.title3)
                 .foregroundStyle(Color.accentColor)

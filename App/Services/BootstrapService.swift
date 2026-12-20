@@ -416,7 +416,10 @@ public actor ProcursusBootstrapEngine {
             guard let inBase = rawIn.baseAddress else { return }
             var inBuf = ZSTD_inBuffer(src: inBase, size: rawIn.count, pos: 0)
 
-            while inBuf.pos < inBuf.size {
+            var lastStatus: Int = 1
+            while inBuf.pos < inBuf.size || lastStatus > 0 {
+                let prevInPos = inBuf.pos
+                let prevOutCount = output.count
                 let status: Int = outChunk.withUnsafeMutableBytes { rawOut in
                     var outBuf = ZSTD_outBuffer(dst: rawOut.baseAddress, size: rawOut.count, pos: 0)
                     let ret = ZSTD_decompressStream(dstream, &outBuf, &inBuf)
@@ -429,8 +432,12 @@ public actor ProcursusBootstrapEngine {
                     let reason = String(cString: ZSTD_getErrorName(status))
                     throw BootstrapError.decompressionFailed("Zstandard decode failed: \(reason)")
                 }
+                lastStatus = status
                 if output.count > maxDecompressedBytes {
                     throw BootstrapError.decompressionFailed("Zstandard payload exceeded 512 MB safety cap.")
+                }
+                if inBuf.pos == prevInPos && output.count == prevOutCount {
+                    break
                 }
             }
         }

@@ -112,7 +112,7 @@ static void test_macho_parse_and_chained_fixups(void) {
     memcpy(cf + 160, "_puts", 6);
 
     mc_loaded_image_t loaded;
-    mc_status_t st = mc_macho_load_image(img, sizeof(img), false, test_resolver, NULL, &loaded);
+    mc_status_t st = mc_macho_load_image(img, sizeof(img), true, test_resolver, NULL, &loaded);
     assert(st == MC_OK);
     assert(loaded.fixups_applied == 1);
     assert(loaded.symbols_bound == 1);
@@ -193,23 +193,28 @@ static void test_deb_and_control(void) {
 
 static void test_expandable_app_scanner(void) {
     mc_vfs_t vfs;
-    assert(mc_vfs_init(&vfs, "/tmp/mc_test_rootfs") == MC_OK);
+    char tmpl[] = "/tmp/mc_test_rootfs_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+    assert(mc_vfs_init(&vfs, root) == MC_OK);
     assert(mc_vfs_prepare_layout(&vfs) == MC_OK);
 
     mc_app_entry_t apps[8];
     assert(mc_vfs_scan_apps(&vfs, apps, 8) == 0);
 
-    /* Install first app (Sileo.app) */
-    mkdir("/tmp/mc_test_rootfs/var/jb/Applications/Sileo.app", 0755);
-    FILE *f1 = fopen("/tmp/mc_test_rootfs/var/jb/Applications/Sileo.app/Info.plist", "wb");
+    char p1[512], p2[512], p3[512];
+    snprintf(p1, sizeof(p1), "%s/var/jb/Applications/Sileo.app", root);
+    snprintf(p2, sizeof(p2), "%s/var/jb/Applications/Sileo.app/Info.plist", root);
+    snprintf(p3, sizeof(p3), "%s/var/jb/Applications/Filza.app", root);
+    mkdir(p1, 0755);
+    FILE *f1 = fopen(p2, "wb");
     assert(f1 != NULL);
     fputs("plist", f1);
     fclose(f1);
     assert(mc_vfs_scan_apps(&vfs, apps, 8) == 1);
     assert(apps[0].has_info_plist == true);
 
-    /* Install second app (e.g. from Sileo/dpkg) -> list dynamically expands to 2 */
-    mkdir("/tmp/mc_test_rootfs/var/jb/Applications/Filza.app", 0755);
+    mkdir(p3, 0755);
     assert(mc_vfs_scan_apps(&vfs, apps, 8) == 2);
     printf("[PASS] test_expandable_app_scanner\n");
 }

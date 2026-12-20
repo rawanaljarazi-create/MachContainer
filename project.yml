@@ -44,10 +44,6 @@ targets:
     dependencies:
       - package: zstd
         product: libzstd
-    info:
-      path: Resources/Info.plist
-    entitlements:
-      path: Resources/MachContainer.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.hashem.MachContainer
@@ -58,8 +54,8 @@ targets:
           - "$(SRCROOT)/Sources/JIT"
           - "$(SRCROOT)/Core"
           - "$(SRCROOT)/Core/include"
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.0.1"
+        CURRENT_PROJECT_VERSION: "2"
         CODE_SIGN_STYLE: Automatic
         DEAD_CODE_STRIPPING: true
         OTHER_LDFLAGS:

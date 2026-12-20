@@ -12,6 +12,7 @@
 #ifdef __APPLE__
 #include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #endif
 
@@ -500,20 +501,56 @@ static mc_status_t apply_dyld_info(
 }
 
 #ifdef __APPLE__
-static void mc_apple_jit_write_protect(int enable_exec) {
-    typedef int (*jit_sup_fn)(void);
-    typedef void (*jit_prot_fn)(int);
-    static jit_sup_fn sup_fn = NULL;
-    static jit_prot_fn prot_fn = NULL;
-    static bool resolved = false;
-    if (!resolved) {
-        sup_fn = (jit_sup_fn)dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_supported_np");
-        prot_fn = (jit_prot_fn)dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
-        resolved = true;
+static void *mc_default_darwin_resolver(const char *symbol_name, const char *dylib_hint, void *ctx) {
+    (void)dylib_hint;
+    const mc_macho_info_t *info = (const mc_macho_info_t *)ctx;
+    if (!symbol_name || symbol_name[0] == '\0') return NULL;
+    const char *lookup = (symbol_name[0] == '_') ? (symbol_name + 1) : symbol_name;
+    void *addr = dlsym(RTLD_DEFAULT, lookup);
+    if (addr) return addr;
+    if (info) {
+        for (uint32_t i = 0; i < info->dylib_count; i++) {
+            const char *path = info->dylibs[i];
+            if (path[0] == '/') {
+                void *h = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
+                if (h) {
+                    addr = dlsym(h, lookup);
+                    if (addr) return addr;
+                }
+            }
+        }
     }
-    if (sup_fn && prot_fn && sup_fn()) {
-        prot_fn(enable_exec);
+    return NULL;
+}
+
+static bool mc_apple_protect_rx(void *addr, size_t size) {
+    kern_return_t kr = vm_protect(
+        mach_task_self(),
+        (vm_address_t)(uintptr_t)addr,
+        (vm_size_t)size,
+        FALSE,
+        VM_PROT_READ | VM_PROT_EXECUTE
+    );
+    if (kr == KERN_SUCCESS) {
+        sys_icache_invalidate(addr, size);
+        return true;
     }
+    kr = vm_protect(
+        mach_task_self(),
+        (vm_address_t)(uintptr_t)addr,
+        (vm_size_t)size,
+        FALSE,
+        VM_PROT_READ | VM_PROT_EXECUTE | VM_PROT_COPY
+    );
+    if (kr == KERN_SUCCESS) {
+        sys_icache_invalidate(addr, size);
+        return true;
+    }
+    if (mprotect(addr, size, PROT_READ | PROT_EXEC) == 0) {
+        sys_icache_invalidate(addr, size);
+        return true;
+    }
+    return false;
 }
 #endif
 
@@ -535,6 +572,10 @@ mc_status_t mc_macho_load_image(
     if (require_exec_prot && !mc_runtime_is_jit_enabled()) {
         return MC_ERR_JIT_REQUIRED;
     }
+    if (!resolver) {
+        resolver = mc_default_darwin_resolver;
+        resolver_ctx = &out_image->info;
+    }
 #endif
 
     uint64_t min_vm = UINT64_MAX;
@@ -549,18 +590,12 @@ mc_status_t mc_macho_load_image(
 
     long page_sz = sysconf(_SC_PAGESIZE);
     if (page_sz <= 0) page_sz = 16384;
-    size_t total_size = (size_t)(((max_vm - min_vm) + (uint64_t)page_sz - 1u) & ~((uint64_t)page_sz - 1u));
+    uint64_t span = max_vm - min_vm;
+    if (span > 512ull * 1024ull * 1024ull) return MC_ERR_MMAP_FAILED;
+    size_t total_size = (size_t)((span + (uint64_t)page_sz - 1u) & ~((uint64_t)page_sz - 1u));
 
-    int map_flags = MAP_PRIVATE | MAP_ANON;
-    int map_prot = PROT_READ | PROT_WRITE;
-#ifdef __APPLE__
-    if (require_exec_prot) {
-        map_flags |= MAP_JIT;
-        map_prot |= PROT_EXEC;
-    }
-#endif
-
-    void *base = mmap(NULL, total_size, map_prot, map_flags, -1, 0);
+    /* Allocate RW anonymous pages (no MAP_JIT / PROT_EXEC on initial mmap so StikJIT CS_DEBUGGED succeeds on iOS 17-27). */
+    void *base = mmap(NULL, total_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (base == MAP_FAILED) {
         return MC_ERR_MMAP_FAILED;
     }
@@ -569,14 +604,6 @@ mc_status_t mc_macho_load_image(
     out_image->mapped_size = total_size;
     out_image->min_vmaddr = min_vm;
     out_image->slide = (uint64_t)(uintptr_t)base - min_vm;
-
-    bool jit_write_unlocked = false;
-#ifdef __APPLE__
-    if (require_exec_prot) {
-        mc_apple_jit_write_protect(0);
-        jit_write_unlocked = true;
-    }
-#endif
 
     const uint8_t *slice = buf + out_image->info.slice_offset;
     for (uint32_t i = 0; i < out_image->info.segment_count; i++) {
@@ -601,29 +628,30 @@ mc_status_t mc_macho_load_image(
         if (st != MC_OK) goto fail;
     }
 
-#ifdef __APPLE__
-    if (jit_write_unlocked) {
-        mc_apple_jit_write_protect(1);
-        jit_write_unlocked = false;
-        sys_icache_invalidate(base, total_size);
-        out_image->jit_rx_active = true;
-    }
-#else
-    (void)jit_write_unlocked;
     if (require_exec_prot) {
         for (uint32_t i = 0; i < out_image->info.segment_count; i++) {
             const mc_segment_t *seg = &out_image->info.segments[i];
-            if (strcmp(seg->segname, "__TEXT") == 0 && seg->vmsize > 0) {
+            if (seg->vmsize == 0 || strcmp(seg->segname, "__PAGEZERO") == 0) continue;
+            if ((seg->initprot & 4u) != 0 || strcmp(seg->segname, "__TEXT") == 0) {
                 uint64_t dest_off = seg->vmaddr - min_vm;
-                if (mprotect((uint8_t *)base + dest_off, (size_t)seg->vmsize, PROT_READ | PROT_EXEC) != 0) {
+                size_t seg_sz = (size_t)((seg->vmsize + (uint64_t)page_sz - 1u) & ~((uint64_t)page_sz - 1u));
+                if (dest_off + seg_sz > total_size) seg_sz = total_size - (size_t)dest_off;
+                void *seg_addr = (uint8_t *)base + dest_off;
+#ifdef __APPLE__
+                if (!mc_apple_protect_rx(seg_addr, seg_sz)) {
                     st = MC_ERR_MMAP_FAILED;
                     goto fail;
                 }
+#else
+                if (mprotect(seg_addr, seg_sz, PROT_READ | PROT_EXEC) != 0) {
+                    st = MC_ERR_MMAP_FAILED;
+                    goto fail;
+                }
+#endif
                 out_image->jit_rx_active = true;
             }
         }
     }
-#endif
 
     if (out_image->info.entry_offset > 0 && out_image->info.entry_offset < total_size) {
         out_image->entry_point = (uint8_t *)base + out_image->info.entry_offset;
@@ -631,11 +659,6 @@ mc_status_t mc_macho_load_image(
     return MC_OK;
 
 fail:
-#ifdef __APPLE__
-    if (jit_write_unlocked) {
-        mc_apple_jit_write_protect(1);
-    }
-#endif
     mc_macho_unload_image(out_image);
     return st;
 }

@@ -26,41 +26,46 @@ struct RootShellView: View {
     var body: some View {
         if !controller.isBootstrapped {
             FirstRunBootstrapView(controller: controller)
-        } else if horizontalSizeClass == .regular {
-            NavigationSplitView {
-                List(ShellTab.allCases, selection: Binding<ShellTab?>(
-                    get: { selectedTab },
-                    set: { if let tab = $0 { selectedTab = tab } }
-                )) { tab in
-                    Label(tab.rawValue, systemImage: tab.systemImage)
-                        .tag(tab)
-                }
-                .navigationTitle("MachContainer")
-            } detail: {
-                NavigationStack {
-                    detailView(for: selectedTab)
-                }
-            }
         } else {
-            TabView(selection: $selectedTab) {
-                NavigationStack {
-                    dashboardView
-                }
-                .tabItem { Label(ShellTab.container.rawValue, systemImage: ShellTab.container.systemImage) }
-                .tag(ShellTab.container)
+            GeometryReader { proxy in
+                if horizontalSizeClass == .regular && proxy.size.width >= 700 {
+                    NavigationSplitView {
+                        List(ShellTab.allCases, selection: Binding<ShellTab?>(
+                            get: { selectedTab },
+                            set: { if let tab = $0 { selectedTab = tab } }
+                        )) { tab in
+                            Label(tab.rawValue, systemImage: tab.systemImage)
+                                .tag(tab)
+                        }
+                        .navigationTitle("MachContainer")
+                    } detail: {
+                        NavigationStack {
+                            detailView(for: selectedTab)
+                        }
+                    }
+                } else {
+                    TabView(selection: $selectedTab) {
+                        NavigationStack {
+                            dashboardView
+                        }
+                        .tabItem { Label(ShellTab.container.rawValue, systemImage: ShellTab.container.systemImage) }
+                        .tag(ShellTab.container)
 
-                NavigationStack {
-                    InstalledPackagesView(controller: controller)
-                }
-                .tabItem { Label(ShellTab.packages.rawValue, systemImage: ShellTab.packages.systemImage) }
-                .tag(ShellTab.packages)
+                        NavigationStack {
+                            InstalledPackagesView(controller: controller)
+                        }
+                        .tabItem { Label(ShellTab.packages.rawValue, systemImage: ShellTab.packages.systemImage) }
+                        .tag(ShellTab.packages)
 
-                NavigationStack {
-                    ProcessInspectorView(controller: controller, selectedBinaryPath: $selectedBinaryPath)
+                        NavigationStack {
+                            ProcessInspectorView(controller: controller, selectedBinaryPath: $selectedBinaryPath)
+                        }
+                        .tabItem { Label(ShellTab.inspector.rawValue, systemImage: ShellTab.inspector.systemImage) }
+                        .tag(ShellTab.inspector)
+                    }
                 }
-                .tabItem { Label(ShellTab.inspector.rawValue, systemImage: ShellTab.inspector.systemImage) }
-                .tag(ShellTab.inspector)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 

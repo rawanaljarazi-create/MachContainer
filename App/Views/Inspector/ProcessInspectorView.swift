@@ -43,10 +43,17 @@ struct ProcessInspectorView: View {
                             .map(String.init)
                         controller.runGuestBinary(at: resolved, arguments: args)
                     } label: {
-                        Label("Run (StikJIT)", systemImage: "play.fill")
-                            .frame(maxWidth: .infinity)
+                        HStack(spacing: 6) {
+                            Image(systemName: "play.fill")
+                                .foregroundStyle(.white)
+                            Text("Run (StikJIT)")
+                                .foregroundStyle(.white)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(.blue)
                     .disabled(
                         controller.isBusy ||
                         selectedBinaryPath.trimmingCharacters(in: .whitespaces).isEmpty
