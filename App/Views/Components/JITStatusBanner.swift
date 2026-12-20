@@ -1,9 +1,14 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct JITStatusBanner: View {
+    @Environment(\.scenePhase) private var scenePhase
     let jitManager: JITStatusManager
 
     @State private var isActivating: Bool = false
+    @State private var copiedNotice: String? = nil
 
     private var statusColor: Color {
         switch jitManager.status {
@@ -35,51 +40,79 @@ struct JITStatusBanner: View {
         }
     }
 
+    private var activeFeedback: String? {
+        copiedNotice ?? jitManager.lastActivationMessage
+    }
+
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: jitManager.isJITEnabled ? "bolt.shield.fill" : "exclamationmark.shield.fill")
-                .font(.title2)
-                .foregroundStyle(statusColor)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Image(systemName: jitManager.isJITEnabled ? "bolt.shield.fill" : "exclamationmark.shield.fill")
+                    .font(.title2)
+                    .foregroundStyle(statusColor)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(statusTitle)
-                    .font(.subheadline.weight(.semibold))
-                Text(statusSubtitle)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(statusTitle)
+                        .font(.subheadline.weight(.semibold))
+                    Text(statusSubtitle)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
 
-            Spacer()
+                Spacer()
 
-            if !jitManager.isJITEnabled && jitManager.status == .waitingForStikJIT {
-                Button {
-                    isActivating = true
-                    Task {
-                        _ = await jitManager.requestStikJITActivation()
-                        isActivating = false
+                if !jitManager.isJITEnabled && jitManager.status == .waitingForStikJIT {
+                    Button {
+                        isActivating = true
+                        copiedNotice = nil
+                        Task {
+                            _ = await jitManager.requestStikJITActivation()
+                            isActivating = false
+                        }
+                    } label: {
+                        if isActivating {
+                            ProgressView()
+                                .tint(.white)
+                                .controlSize(.small)
+                        } else {
+                            Text("Enable JIT")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
                     }
-                } label: {
-                    if isActivating {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Text("Enable JIT")
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+                    .disabled(isActivating)
+                } else {
+                    Button {
+                        copiedNotice = nil
+                        jitManager.refresh()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
                             .font(.caption.weight(.semibold))
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("Refresh JIT status")
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(isActivating)
-            } else {
-                Button {
-                    jitManager.refresh()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption.weight(.semibold))
+            }
+
+            if let feedback = activeFeedback, !jitManager.isJITEnabled {
+                HStack(spacing: 8) {
+                    Text(feedback)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    #if canImport(UIKit)
+                    Button("Copy ID") {
+                        UIPasteboard.general.string = Bundle.main.bundleIdentifier ?? "dev.hashem.MachContainer"
+                        copiedNotice = "Copied bundle ID. Open StikDebug / StikJIT and attach to MachContainer."
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    #endif
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .accessibilityLabel("Refresh JIT status")
             }
         }
         .padding(12)
@@ -88,5 +121,13 @@ struct JITStatusBanner: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(statusColor.opacity(0.28), lineWidth: 1)
         )
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                jitManager.refresh()
+                if jitManager.isJITEnabled {
+                    copiedNotice = nil
+                }
+            }
+        }
     }
 }

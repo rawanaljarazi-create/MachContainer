@@ -4,7 +4,7 @@ import Observation
 import UIKit
 #endif
 
-/// Live StikJIT / CS_DEBUGGED status manager for sideloaded iOS execution.
+/// Live StikJIT / StikDebug / CS_DEBUGGED status manager for sideloaded iOS execution.
 @MainActor
 @Observable
 public final class JITStatusManager {
@@ -22,7 +22,7 @@ public final class JITStatusManager {
         public var errorDescription: String? {
             switch self {
             case .jitNotEnabled:
-                return "StikJIT is not attached (CS_DEBUGGED=0). Tap 'Enable via StikJIT' before launching guest Mach-O binaries."
+                return "StikJIT is not attached (CS_DEBUGGED=0). Tap 'Enable JIT' or attach from StikDebug before launching guest Mach-O binaries."
             case .missingGetTaskAllow:
                 return "Binary was signed without get-task-allow. Re-sign with a Development certificate via SideStore or AltStore."
             }
@@ -34,6 +34,7 @@ public final class JITStatusManager {
     public private(set) var hasGetTaskAllow: Bool = false
     public private(set) var wxWriteProtectSupported: Bool = false
     public private(set) var lastChecked: Date = .now
+    public private(set) var lastActivationMessage: String?
 
     public var isJITEnabled: Bool { status == .enabled }
 
@@ -57,6 +58,7 @@ public final class JITStatusManager {
             status = .unsupportedPlatform
         } else if info.is_debugged {
             status = .enabled
+            lastActivationMessage = nil
         } else if !info.has_get_task_allow && info.raw_flags != 0 {
             status = .missingEntitlement
         } else {
@@ -78,25 +80,62 @@ public final class JITStatusManager {
         }
     }
 
-    /// Build the StikJIT deep link targeting this app's bundle identifier.
-    public func stikJITLaunchURL(bundleID: String = Bundle.main.bundleIdentifier ?? "dev.hashem.MachContainer") -> URL? {
+    /// Build the StikJIT / StikDebug deep link targeting this app's bundle identifier and PID.
+    public func stikJITLaunchURL(
+        scheme: String = "stikjit",
+        bundleID: String = Bundle.main.bundleIdentifier ?? "dev.hashem.MachContainer",
+        includePID: Bool = true
+    ) -> URL? {
         var components = URLComponents()
-        components.scheme = "stikjit"
+        components.scheme = scheme
         components.host = "enable-jit"
-        components.queryItems = [URLQueryItem(name: "bundle-id", value: bundleID)]
+        var items = [URLQueryItem(name: "bundle-id", value: bundleID)]
+        if includePID {
+            items.append(URLQueryItem(name: "pid", value: String(getpid())))
+        }
+        components.queryItems = items
         return components.url
     }
 
-    /// Trigger StikJIT on iOS to attach debugserver and flip CS_DEBUGGED.
+    /// Trigger StikJIT / StikDebug on iOS to attach debugserver and flip CS_DEBUGGED.
     public func requestStikJITActivation() async -> Bool {
         #if canImport(UIKit)
-        guard let url = stikJITLaunchURL() else { return false }
-        let opened = await UIApplication.shared.open(url)
-        if opened {
-            _ = await pollUntilEnabled(timeoutSeconds: 15)
+        let bundleID = Bundle.main.bundleIdentifier ?? "dev.hashem.MachContainer"
+        let pid = getpid()
+        let candidates: [(String, URL)] = [
+            ("StikJIT", stikJITLaunchURL(scheme: "stikjit", bundleID: bundleID, includePID: true)),
+            ("StikDebug", stikJITLaunchURL(scheme: "stikdebug", bundleID: bundleID, includePID: true)),
+            ("StikJIT", stikJITLaunchURL(scheme: "stikjit", bundleID: bundleID, includePID: false)),
+            ("StikDebug", stikJITLaunchURL(scheme: "stikdebug", bundleID: bundleID, includePID: false)),
+            ("StikJIT", URL(string: "stikjit://")),
+            ("StikDebug", URL(string: "stikdebug://"))
+        ].compactMap { name, url in
+            guard let url else { return nil }
+            return (name, url)
         }
-        return isJITEnabled
+
+        var openedApp: String?
+        for (name, url) in candidates {
+            if await UIApplication.shared.open(url) {
+                openedApp = name
+                break
+            }
+        }
+
+        if let openedApp {
+            lastActivationMessage = "Opened \(openedApp) — waiting for CS_DEBUGGED (PID \(pid))..."
+            let enabled = await pollUntilEnabled(timeoutSeconds: 15)
+            if !enabled {
+                lastActivationMessage = "\(openedApp) opened, but CS_DEBUGGED is still 0. Select MachContainer in \(openedApp) with LocalDevVPN on."
+            }
+            return enabled
+        } else {
+            UIPasteboard.general.string = bundleID
+            lastActivationMessage = "No StikJIT/StikDebug URL handler responded. Open StikDebug manually and attach to \(bundleID) (copied, PID \(pid))."
+            return false
+        }
         #else
+        lastActivationMessage = "StikJIT activation is only available on iOS."
         return false
         #endif
     }

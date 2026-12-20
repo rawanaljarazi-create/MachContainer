@@ -108,6 +108,7 @@ typedef struct {
 typedef void *(*mc_symbol_resolver_fn)(const char *symbol_name, const char *dylib_hint, void *ctx);
 
 const char *mc_status_string(mc_status_t status);
+const char *mc_macho_last_error_detail(void);
 
 /* Parse a Mach-O 64-bit or FAT image from memory; selects arm64 and explicitly flags arm64e-only binaries. */
 mc_status_t mc_macho_parse(const uint8_t *buf, size_t len, mc_macho_info_t *out_info);

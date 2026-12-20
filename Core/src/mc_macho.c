@@ -68,6 +68,22 @@ static bool read_sleb128(const uint8_t **p, const uint8_t *end, int64_t *out) {
     return false;
 }
 
+static _Thread_local char g_last_err_detail[256] = {0};
+
+const char *mc_macho_last_error_detail(void) {
+    return g_last_err_detail;
+}
+
+static void set_err_detail(const char *sym, const char *hint) {
+    if (sym && hint && hint[0] != '\0') {
+        snprintf(g_last_err_detail, sizeof(g_last_err_detail), "%s (from %s)", sym, hint);
+    } else if (sym) {
+        snprintf(g_last_err_detail, sizeof(g_last_err_detail), "%s", sym);
+    } else {
+        g_last_err_detail[0] = '\0';
+    }
+}
+
 const char *mc_status_string(mc_status_t status) {
     switch (status) {
         case MC_OK: return "ok";
@@ -308,20 +324,28 @@ static mc_status_t apply_chained_fixups(
                     if (ordinal >= imports_cnt) return MC_ERR_FIXUP_FAILED;
 
                     uint32_t name_off = 0;
+                    int32_t lib_ordinal = 0;
+                    bool is_weak = false;
                     if (imports_fmt == 1) {
                         if ((uint64_t)imports_off + (uint64_t)(ordinal + 1) * 4u > sz) return MC_ERR_FIXUP_FAILED;
                         uint32_t imp = read_u32_le(hdr + imports_off + ordinal * 4u);
+                        lib_ordinal = (int8_t)(imp & 0xFFu);
+                        is_weak = ((imp >> 8) & 1u) != 0;
                         name_off = (imp >> 9) & 0x7FFFFFu;
                     } else if (imports_fmt == 2) {
                         if ((uint64_t)imports_off + (uint64_t)(ordinal + 1) * 8u > sz) return MC_ERR_FIXUP_FAILED;
                         uint32_t imp = read_u32_le(hdr + imports_off + ordinal * 8u);
                         int32_t imp_add = (int32_t)read_u32_le(hdr + imports_off + ordinal * 8u + 4u);
+                        lib_ordinal = (int8_t)(imp & 0xFFu);
+                        is_weak = ((imp >> 8) & 1u) != 0;
                         name_off = (imp >> 9) & 0x7FFFFFu;
                         addend += imp_add;
                     } else {
                         if ((uint64_t)imports_off + (uint64_t)(ordinal + 1) * 16u > sz) return MC_ERR_FIXUP_FAILED;
                         uint64_t imp = read_u64_le(hdr + imports_off + ordinal * 16u);
                         int64_t imp_add = (int64_t)read_u64_le(hdr + imports_off + ordinal * 16u + 8u);
+                        lib_ordinal = (int16_t)(imp & 0xFFFFu);
+                        is_weak = ((imp >> 16) & 1u) != 0;
                         name_off = (uint32_t)((imp >> 32) & 0xFFFFFFFFu);
                         addend += imp_add;
                     }
@@ -331,10 +355,23 @@ static mc_status_t apply_chained_fixups(
                     size_t avail = sz - (symbols_off + name_off);
                     if (memchr(sym, '\0', avail) == NULL) return MC_ERR_FIXUP_FAILED;
 
-                    void *addr = resolver ? resolver(sym, NULL, resolver_ctx) : NULL;
-                    if (!addr) return MC_ERR_SYMBOL_UNRESOLVED;
-                    *slot = (uint64_t)(uintptr_t)addr + (uint64_t)addend;
-                    img->symbols_bound++;
+                    const char *dylib_hint = NULL;
+                    if (lib_ordinal > 0 && (uint32_t)lib_ordinal <= img->info.dylib_count) {
+                        dylib_hint = img->info.dylibs[lib_ordinal - 1];
+                    }
+
+                    void *addr = resolver ? resolver(sym, dylib_hint, resolver_ctx) : NULL;
+                    if (!addr) {
+                        if (is_weak || lib_ordinal == -3) {
+                            *slot = 0;
+                        } else {
+                            set_err_detail(sym, dylib_hint);
+                            return MC_ERR_SYMBOL_UNRESOLVED;
+                        }
+                    } else {
+                        *slot = (uint64_t)(uintptr_t)addr + (uint64_t)addend;
+                        img->symbols_bound++;
+                    }
                 } else {
                     uint64_t target = raw & 0xFFFFFFFFFull;
                     if (pointer_fmt == 6) {
@@ -443,6 +480,7 @@ static mc_status_t apply_dyld_info(
         uint64_t seg_off = 0;
         int64_t addend = 0;
         const char *sym_name = NULL;
+        bool sym_weak = false;
 
         while (p < end) {
             uint8_t op = *p & 0xF0u;
@@ -456,6 +494,7 @@ static mc_status_t apply_dyld_info(
                 uint64_t dummy = 0;
                 if (!read_uleb128(&p, end, &dummy)) return MC_ERR_FIXUP_FAILED;
             } else if (op == 0x40u) { /* SET_SYMBOL_TRAILING_FLAGS_IMM */
+                sym_weak = (imm & 1u) != 0;
                 sym_name = (const char *)p;
                 const uint8_t *nul = memchr(p, '\0', (size_t)(end - p));
                 if (!nul) return MC_ERR_FIXUP_FAILED;
@@ -481,13 +520,16 @@ static mc_status_t apply_dyld_info(
                 }
                 if (!sym_name || seg_idx >= img->info.segment_count) return MC_ERR_FIXUP_FAILED;
                 void *addr = resolver ? resolver(sym_name, NULL, resolver_ctx) : NULL;
-                if (!addr) return MC_ERR_SYMBOL_UNRESOLVED;
+                if (!addr && !sym_weak) {
+                    set_err_detail(sym_name, NULL);
+                    return MC_ERR_SYMBOL_UNRESOLVED;
+                }
                 uint64_t base_off = img->info.segments[seg_idx].vmaddr - img->min_vmaddr;
                 for (uint64_t i = 0; i < cnt; i++) {
                     if (base_off + seg_off + 8 > img->mapped_size) return MC_ERR_FIXUP_FAILED;
                     uint64_t *slot = (uint64_t *)((uint8_t *)img->base_addr + base_off + seg_off);
-                    *slot = (uint64_t)(uintptr_t)addr + (uint64_t)addend;
-                    img->symbols_bound++;
+                    *slot = addr ? ((uint64_t)(uintptr_t)addr + (uint64_t)addend) : 0u;
+                    if (addr) img->symbols_bound++;
                     img->fixups_applied++;
                     seg_off += 8u + skip;
                 }
@@ -501,24 +543,47 @@ static mc_status_t apply_dyld_info(
 }
 
 #ifdef __APPLE__
+typedef struct {
+    const mc_macho_info_t *info;
+    bool dylibs_preloaded;
+    void *(*objc_get_class_fn)(const char *);
+    void *(*objc_get_metaclass_fn)(const char *);
+} mc_darwin_resolver_ctx_t;
+
 static void *mc_default_darwin_resolver(const char *symbol_name, const char *dylib_hint, void *ctx) {
-    (void)dylib_hint;
-    const mc_macho_info_t *info = (const mc_macho_info_t *)ctx;
+    mc_darwin_resolver_ctx_t *rctx = (mc_darwin_resolver_ctx_t *)ctx;
     if (!symbol_name || symbol_name[0] == '\0') return NULL;
     const char *lookup = (symbol_name[0] == '_') ? (symbol_name + 1) : symbol_name;
-    void *addr = dlsym(RTLD_DEFAULT, lookup);
-    if (addr) return addr;
-    if (info) {
-        for (uint32_t i = 0; i < info->dylib_count; i++) {
-            const char *path = info->dylibs[i];
+
+    if (rctx && !rctx->dylibs_preloaded && rctx->info) {
+        rctx->dylibs_preloaded = true;
+        for (uint32_t i = 0; i < rctx->info->dylib_count; i++) {
+            const char *path = rctx->info->dylibs[i];
             if (path[0] == '/') {
-                void *h = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
-                if (h) {
-                    addr = dlsym(h, lookup);
-                    if (addr) return addr;
-                }
+                (void)dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
             }
         }
+        rctx->objc_get_class_fn = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "objc_getClass");
+        rctx->objc_get_metaclass_fn = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "objc_getMetaClass");
+    }
+
+    if (dylib_hint && dylib_hint[0] == '/') {
+        void *h = dlopen(dylib_hint, RTLD_LAZY | RTLD_GLOBAL);
+        if (h) {
+            void *a = dlsym(h, lookup);
+            if (a) return a;
+        }
+    }
+
+    void *addr = dlsym(RTLD_DEFAULT, lookup);
+    if (addr) return addr;
+
+    /* Fallback for Objective-C class & metaclass references */
+    if (rctx && strncmp(lookup, "OBJC_CLASS_$_", 13) == 0 && rctx->objc_get_class_fn) {
+        return rctx->objc_get_class_fn(lookup + 13);
+    }
+    if (rctx && strncmp(lookup, "OBJC_METACLASS_$_", 17) == 0 && rctx->objc_get_metaclass_fn) {
+        return rctx->objc_get_metaclass_fn(lookup + 17);
     }
     return NULL;
 }
@@ -564,6 +629,7 @@ mc_status_t mc_macho_load_image(
 ) {
     if (!buf || !out_image) return MC_ERR_INVALID_ARG;
     memset(out_image, 0, sizeof(*out_image));
+    g_last_err_detail[0] = '\0';
 
     mc_status_t st = mc_macho_parse(buf, len, &out_image->info);
     if (st != MC_OK) return st;
@@ -572,9 +638,12 @@ mc_status_t mc_macho_load_image(
     if (require_exec_prot && !mc_runtime_is_jit_enabled()) {
         return MC_ERR_JIT_REQUIRED;
     }
+    mc_darwin_resolver_ctx_t default_rctx;
+    memset(&default_rctx, 0, sizeof(default_rctx));
+    default_rctx.info = &out_image->info;
     if (!resolver) {
         resolver = mc_default_darwin_resolver;
-        resolver_ctx = &out_image->info;
+        resolver_ctx = &default_rctx;
     }
 #endif
 

@@ -23,7 +23,11 @@ public enum CoreBridge {
         guard let ptr = mc_status_string(status) else {
             return "Unknown status (\(status.rawValue))"
         }
-        return String(cString: ptr)
+        let base = String(cString: ptr)
+        if let detailPtr = mc_macho_last_error_detail(), detailPtr[0] != 0 {
+            return "\(base): \(String(cString: detailPtr))"
+        }
+        return base
     }
 
     public static func prepareRootfs(containerRoot: URL) throws -> String {

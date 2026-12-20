@@ -42,6 +42,7 @@
     <key>LSApplicationQueriesSchemes</key>
     <array>
         <string>stikjit</string>
+        <string>stikdebug</string>
         <string>sidestore</string>
         <string>altstore</string>
         <string>livecontainer</string>
