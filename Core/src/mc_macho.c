@@ -99,6 +99,7 @@ const char *mc_status_string(mc_status_t status) {
         case MC_ERR_FIXUP_FAILED: return "dyld chained fixup / rebase failed";
         case MC_ERR_SYMBOL_UNRESOLVED: return "external symbol resolution failed";
         case MC_ERR_EXEC_FAILED: return "guest execution failed";
+        case MC_ERR_UIKIT_NESTED_MAIN: return "UIKit GUI app mapped & bound cleanly, but cannot run nested UIApplicationMain in-process without LiveContainer-style dyld/libobjc relaunch (crash prevented)";
         default: return "unknown error";
     }
 }
@@ -210,6 +211,10 @@ mc_status_t mc_macho_parse(const uint8_t *buf, size_t len, mc_macho_info_t *out_
                 if (max_len >= MC_MAX_PATH) max_len = MC_MAX_PATH - 1;
                 memcpy(out_info->dylibs[out_info->dylib_count], lc + str_off, max_len);
                 out_info->dylibs[out_info->dylib_count][max_len] = '\0';
+                if (strstr(out_info->dylibs[out_info->dylib_count], "UIKit.framework") != NULL ||
+                    strstr(out_info->dylibs[out_info->dylib_count], "SwiftUI.framework") != NULL) {
+                    out_info->is_uikit_app = true;
+                }
                 out_info->dylib_count++;
             }
         } else if (cmd == MC_LC_RPATH && cmdsize >= 12) {
@@ -738,4 +743,66 @@ void mc_macho_unload_image(mc_loaded_image_t *image) {
         munmap(image->base_addr, image->mapped_size);
     }
     memset(image, 0, sizeof(*image));
+}
+
+
+static void write_u32_le_buf(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void write_u64_le_buf(uint8_t *p, uint64_t v) {
+    write_u32_le_buf(p, (uint32_t)(v & 0xFFFFFFFFu));
+    write_u32_le_buf(p + 4, (uint32_t)(v >> 32));
+}
+
+mc_status_t mc_macho_patch_to_dylib(const char *src_path, const char *dst_path) {
+    if (!src_path || !dst_path) return MC_ERR_INVALID_ARG;
+    FILE *in = fopen(src_path, "rb");
+    if (!in) return MC_ERR_IO;
+    if (fseek(in, 0, SEEK_END) != 0) { fclose(in); return MC_ERR_IO; }
+    long sz = ftell(in);
+    if (sz <= 32 || sz > 256L * 1024L * 1024L) { fclose(in); return MC_ERR_IO; }
+    rewind(in);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(in); return MC_ERR_MMAP_FAILED; }
+    if (fread(buf, 1, (size_t)sz, in) != (size_t)sz) { free(buf); fclose(in); return MC_ERR_IO; }
+    fclose(in);
+
+    mc_macho_info_t info;
+    mc_status_t st = mc_macho_parse(buf, (size_t)sz, &info);
+    if (st != MC_OK) { free(buf); return st; }
+
+    uint8_t *slice = buf + info.slice_offset;
+    size_t slice_len = (size_t)info.slice_size;
+
+    /* Convert MH_EXECUTE (2) -> MH_DYLIB (6) */
+    write_u32_le_buf(slice + 12, 6u);
+
+    /* Clear __PAGEZERO vmsize so dyld accepts the MH_DYLIB mapping */
+    uint32_t ncmds = read_u32_le(slice + 16);
+    uint32_t sizeofcmds = read_u32_le(slice + 20);
+    uint64_t cursor = 32;
+    for (uint32_t i = 0; i < ncmds && cursor + 8 <= (uint64_t)32 + sizeofcmds; i++) {
+        uint32_t cmd = read_u32_le(slice + cursor);
+        uint32_t cmdsize = read_u32_le(slice + cursor + 4);
+        if (cmdsize < 8 || cursor + cmdsize > (uint64_t)32 + sizeofcmds) break;
+        if (cmd == MC_LC_SEGMENT_64 && cmdsize >= 72) {
+            if (memcmp(slice + cursor + 8, "__PAGEZERO", 10) == 0) {
+                memcpy(slice + cursor + 8, "__NONE____", 10);
+                write_u64_le_buf(slice + cursor + 24, 0u);
+                write_u64_le_buf(slice + cursor + 32, 0u);
+            }
+        }
+        cursor += cmdsize;
+    }
+
+    FILE *out = fopen(dst_path, "wb");
+    if (!out) { free(buf); return MC_ERR_IO; }
+    size_t written = fwrite(slice, 1, slice_len, out);
+    fclose(out);
+    free(buf);
+    return (written == slice_len) ? MC_OK : MC_ERR_IO;
 }

@@ -22,7 +22,7 @@ struct ContainerDashboardView: View {
                     apps: controller.installedApps,
                     isBusy: controller.isBusy,
                     onLaunchApp: { app in
-                        controller.runGuestBinary(at: app.executableHostPath, arguments: [])
+                        controller.launchGuestApp(app)
                     },
                     onInspectApp: { app in
                         onInspectApp(app)
@@ -163,6 +163,28 @@ struct ContainerDashboardView: View {
         } message: {
             Text("This deletes all extracted Procursus files, packages, and binaries inside the app sandbox.")
         }
+        #if canImport(UIKit)
+        .fullScreenCover(isPresented: Binding(
+            get: { controller.guestSurfaceHost.isPresentingGuest },
+            set: { if !$0 { controller.guestSurfaceHost.detachGuestSurface() } }
+        )) {
+            if let guestVC = controller.guestSurfaceHost.activeGuestController {
+                NavigationStack {
+                    GuestSurfaceContainerView(guestController: guestVC)
+                        .ignoresSafeArea(edges: .bottom)
+                        .navigationTitle(controller.guestSurfaceHost.activeGuestTitle ?? "Guest App")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("Close") {
+                                    controller.guestSurfaceHost.detachGuestSurface()
+                                }
+                            }
+                        }
+                }
+            }
+        }
+        #endif
         .task {
             controller.startWatchingInstalledApps()
             await controller.refreshContainerInventory()

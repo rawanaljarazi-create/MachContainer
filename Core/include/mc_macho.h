@@ -48,7 +48,8 @@ typedef enum {
     MC_ERR_MMAP_FAILED = -9,
     MC_ERR_FIXUP_FAILED = -10,
     MC_ERR_SYMBOL_UNRESOLVED = -11,
-    MC_ERR_EXEC_FAILED = -12
+    MC_ERR_EXEC_FAILED = -12,
+    MC_ERR_UIKIT_NESTED_MAIN = -13
 } mc_status_t;
 
 typedef struct {
@@ -75,6 +76,7 @@ typedef struct {
     bool     has_chained_fixups;
     bool     has_dyld_info;
     bool     has_code_signature;
+    bool     is_uikit_app;
     uint64_t entry_offset;      /* from LC_MAIN */
     uint64_t stack_size;
     uint32_t chained_fixups_off;
@@ -128,6 +130,9 @@ mc_status_t mc_macho_load_image(
 
 /* Unmap a loaded guest image and release all pages cleanly. */
 void mc_macho_unload_image(mc_loaded_image_t *image);
+
+/* Patch an arm64 MH_EXECUTE binary into a loadable MH_DYLIB copy (LiveContainer-style) for dlopen() guest UIKit launch. */
+mc_status_t mc_macho_patch_to_dylib(const char *src_path, const char *dst_path);
 
 #ifdef __cplusplus
 }

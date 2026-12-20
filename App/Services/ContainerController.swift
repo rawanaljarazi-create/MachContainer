@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 import Observation
 import Darwin
 
@@ -11,6 +14,9 @@ public final class ContainerController {
     }
 
     public let jitManager: JITStatusManager
+    #if canImport(UIKit)
+    public let guestSurfaceHost = GuestDisplaySurfaceHost()
+    #endif
     public let containerRoot: URL
     private let bootstrapEngine = ProcursusBootstrapEngine()
 
@@ -242,6 +248,74 @@ public final class ContainerController {
             let summary = try CoreBridge.inspectMachO(at: path)
             inspectedMachO = summary
             appendLog(.info, "Parsed Mach-O \(URL(fileURLWithPath: path).lastPathComponent): \(summary.segments.count) segments, \(summary.dylibs.count) dylibs, arm64e=\(summary.isArm64e)")
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            appendLog(.error, error.localizedDescription)
+        }
+    }
+
+
+    /// Launches a guest UIKit `.app` bundle on the main actor via `GuestDisplaySurfaceHost`
+    /// instead of jumping into `UIApplicationMain` on a background thread (which crashes the host UIApplication).
+    public func launchGuestApp(_ app: InstalledAppRecord) {
+        guard !isBusy else { return }
+        lastErrorMessage = nil
+
+        do {
+            try jitManager.requireJIT()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            appendLog(.warning, error.localizedDescription)
+            return
+        }
+
+        // Verify the Mach-O header first without invoking UIApplicationMain on a background thread.
+        do {
+            let summary = try CoreBridge.inspectMachO(at: app.executableHostPath)
+            inspectedMachO = summary
+            if summary.isArm64e {
+                let msg = "\(app.displayName) is arm64e-only (PAC) and cannot run under sideloaded arm64."
+                lastErrorMessage = msg
+                appendLog(.error, msg)
+                return
+            }
+            let linksUIKit = summary.dylibs.contains { $0.contains("UIKit") }
+            if !linksUIKit {
+                runGuestBinary(at: app.executableHostPath, arguments: [])
+                return
+            }
+            let patchDir = FileManager.default.temporaryDirectory.appendingPathComponent("mc_guest_dylibs", isDirectory: true)
+            try FileManager.default.createDirectory(at: patchDir, withIntermediateDirectories: true)
+            let patchedURL = patchDir.appendingPathComponent("\(app.executableName).dylib")
+            let patchStatus = mc_macho_patch_to_dylib(app.executableHostPath, patchedURL.path)
+            guard patchStatus == MC_OK else {
+                let msg = "Failed to patch \(app.displayName) to MH_DYLIB: \(CoreBridge.statusMessage(patchStatus))"
+                lastErrorMessage = msg
+                appendLog(.error, msg)
+                return
+            }
+
+            guard dlopen(patchedURL.path, RTLD_NOW | RTLD_GLOBAL) != nil else {
+                let dlErr = dlerror().map { String(cString: $0) } ?? "unknown dlopen error"
+                let msg = "AMFI/dyld blocked unsigned MH_DYLIB dlopen for \(app.displayName) (needs team-cert re-signing like LiveContainer): \(dlErr)"
+                lastErrorMessage = msg
+                appendLog(.warning, msg)
+                return
+            }
+
+            #if canImport(UIKit)
+            if let guestBundle = Bundle(path: app.appBundleHostPath),
+               let sbName = guestBundle.object(forInfoDictionaryKey: "UIMainStoryboardFile") as? String,
+               !sbName.isEmpty,
+               let rootVC = UIStoryboard(name: sbName, bundle: guestBundle).instantiateInitialViewController() {
+                guestSurfaceHost.attachGuestRootViewController(rootVC, title: app.displayName)
+                appendLog(.success, "Launched \(app.displayName) UIKit storyboard inside GuestDisplaySurfaceHost.")
+                return
+            }
+            #endif
+            let msg = "Loaded \(app.displayName) via dlopen, but no UIMainStoryboardFile root controller was found in Info.plist."
+            lastErrorMessage = msg
+            appendLog(.info, msg)
         } catch {
             lastErrorMessage = error.localizedDescription
             appendLog(.error, error.localizedDescription)
