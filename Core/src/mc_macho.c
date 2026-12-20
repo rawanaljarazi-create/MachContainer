@@ -74,6 +74,34 @@ const char *mc_macho_last_error_detail(void) {
     return g_last_err_detail;
 }
 
+static char g_search_exe_dir[512];
+static char g_search_rootfs_dir[512];
+
+void mc_macho_set_search_context(const char *binary_path, const char *rootfs_host_path) {
+    g_search_exe_dir[0] = '\0';
+    g_search_rootfs_dir[0] = '\0';
+    if (binary_path && binary_path[0] != '\0') {
+        const char *slash = strrchr(binary_path, '/');
+        if (slash && slash > binary_path) {
+            size_t dlen = (size_t)(slash - binary_path);
+            if (dlen >= sizeof(g_search_exe_dir)) dlen = sizeof(g_search_exe_dir) - 1;
+            memcpy(g_search_exe_dir, binary_path, dlen);
+            g_search_exe_dir[dlen] = '\0';
+        }
+        const char *jb = strstr(binary_path, "/var/jb/");
+        if (jb && jb > binary_path) {
+            size_t rlen = (size_t)(jb - binary_path);
+            if (rlen >= sizeof(g_search_rootfs_dir)) rlen = sizeof(g_search_rootfs_dir) - 1;
+            memcpy(g_search_rootfs_dir, binary_path, rlen);
+            g_search_rootfs_dir[rlen] = '\0';
+        }
+    }
+    if (rootfs_host_path && rootfs_host_path[0] != '\0') {
+        snprintf(g_search_rootfs_dir, sizeof(g_search_rootfs_dir), "%s", rootfs_host_path);
+    }
+}
+
+
 static void set_err_detail(const char *sym, const char *hint) {
     if (sym && hint && hint[0] != '\0') {
         snprintf(g_last_err_detail, sizeof(g_last_err_detail), "%s (from %s)", sym, hint);
@@ -201,6 +229,11 @@ mc_status_t mc_macho_parse(const uint8_t *buf, size_t len, mc_macho_info_t *out_
                 seg->initprot = read_u32_le(lc + 60);
                 seg->nsects   = read_u32_le(lc + 64);
             }
+        } else if (cmd == MC_LC_SYMTAB && cmdsize >= 24) {
+            out_info->symtab_symoff  = read_u32_le(lc + 8);
+            out_info->symtab_nsyms   = read_u32_le(lc + 12);
+            out_info->symtab_stroff  = read_u32_le(lc + 16);
+            out_info->symtab_strsize = read_u32_le(lc + 20);
         } else if (cmd == MC_LC_MAIN && cmdsize >= 24) {
             out_info->entry_offset = read_u64_le(lc + 8);
             out_info->stack_size   = read_u64_le(lc + 16);
@@ -548,12 +581,77 @@ static mc_status_t apply_dyld_info(
 }
 
 #ifdef __APPLE__
+#define MC_MAX_GUEST_DYLIBS 16
+
+typedef struct {
+    char path[512];
+    mc_loaded_image_t image;
+    uint8_t *raw_buf;
+    size_t raw_len;
+    bool loaded;
+} mc_guest_dylib_slot_t;
+
 typedef struct {
     const mc_macho_info_t *info;
     bool dylibs_preloaded;
+    int depth;
     void *(*objc_get_class_fn)(const char *);
     void *(*objc_get_metaclass_fn)(const char *);
+    mc_guest_dylib_slot_t guest_dylibs[MC_MAX_GUEST_DYLIBS];
+    uint32_t guest_dylib_count;
 } mc_darwin_resolver_ctx_t;
+
+static void *mc_find_symtab_export(const mc_guest_dylib_slot_t *slot, const char *symbol_name) {
+    if (!slot || !slot->loaded || !slot->raw_buf || !symbol_name) return NULL;
+    const mc_macho_info_t *info = &slot->image.info;
+    if (info->symtab_nsyms == 0 || info->symtab_strsize == 0) return NULL;
+    const uint8_t *slice = slot->raw_buf + info->slice_offset;
+    uint64_t sym_end = (uint64_t)info->symtab_symoff + (uint64_t)info->symtab_nsyms * 16u;
+    uint64_t str_end = (uint64_t)info->symtab_stroff + (uint64_t)info->symtab_strsize;
+    if (sym_end > info->slice_size || str_end > info->slice_size) return NULL;
+
+    const char *strtab = (const char *)(slice + info->symtab_stroff);
+    for (uint32_t i = 0; i < info->symtab_nsyms; i++) {
+        const uint8_t *nl = slice + info->symtab_symoff + (size_t)i * 16u;
+        uint32_t strx = read_u32_le(nl);
+        uint8_t n_type = nl[4];
+        uint64_t n_value = read_u64_le(nl + 8);
+        /* N_EXT (0x01) and N_SECT (0x0E) */
+        if ((n_type & 0x01u) == 0 || (n_type & 0x0Eu) != 0x0Eu) continue;
+        if (strx >= info->symtab_strsize) continue;
+        if (strcmp(strtab + strx, symbol_name) == 0) {
+            return (void *)(uintptr_t)(slot->image.slide + n_value);
+        }
+    }
+    return NULL;
+}
+
+static bool mc_resolve_guest_dylib_host_path(const char *dylib_hint, char *out_path, size_t out_cap) {
+    if (!dylib_hint || !out_path || out_cap == 0) return false;
+    const char *sub = NULL;
+    if (strncmp(dylib_hint, "@rpath/", 7) == 0) sub = dylib_hint + 7;
+    else if (strncmp(dylib_hint, "@executable_path/", 17) == 0) sub = dylib_hint + 17;
+    else if (strncmp(dylib_hint, "@loader_path/", 13) == 0) sub = dylib_hint + 13;
+
+    char cand[512];
+    if (sub && g_search_exe_dir[0] != '\0') {
+        snprintf(cand, sizeof(cand), "%s/Frameworks/%s", g_search_exe_dir, sub);
+        if (access(cand, R_OK) == 0) { snprintf(out_path, out_cap, "%s", cand); return true; }
+        snprintf(cand, sizeof(cand), "%s/%s", g_search_exe_dir, sub);
+        if (access(cand, R_OK) == 0) { snprintf(out_path, out_cap, "%s", cand); return true; }
+        snprintf(cand, sizeof(cand), "%s/../lib/%s", g_search_exe_dir, sub);
+        if (access(cand, R_OK) == 0) { snprintf(out_path, out_cap, "%s", cand); return true; }
+    }
+    if (strncmp(dylib_hint, "/var/jb/", 8) == 0 && g_search_rootfs_dir[0] != '\0') {
+        snprintf(cand, sizeof(cand), "%s%s", g_search_rootfs_dir, dylib_hint);
+        if (access(cand, R_OK) == 0) { snprintf(out_path, out_cap, "%s", cand); return true; }
+    }
+    if (sub && g_search_rootfs_dir[0] != '\0') {
+        snprintf(cand, sizeof(cand), "%s/var/jb/usr/lib/%s", g_search_rootfs_dir, sub);
+        if (access(cand, R_OK) == 0) { snprintf(out_path, out_cap, "%s", cand); return true; }
+    }
+    return false;
+}
 
 static void *mc_default_darwin_resolver(const char *symbol_name, const char *dylib_hint, void *ctx) {
     mc_darwin_resolver_ctx_t *rctx = (mc_darwin_resolver_ctx_t *)ctx;
@@ -564,7 +662,7 @@ static void *mc_default_darwin_resolver(const char *symbol_name, const char *dyl
         rctx->dylibs_preloaded = true;
         for (uint32_t i = 0; i < rctx->info->dylib_count; i++) {
             const char *path = rctx->info->dylibs[i];
-            if (path[0] == '/') {
+            if (path[0] == '/' && strncmp(path, "/var/jb/", 8) != 0) {
                 (void)dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
             }
         }
@@ -572,7 +670,7 @@ static void *mc_default_darwin_resolver(const char *symbol_name, const char *dyl
         rctx->objc_get_metaclass_fn = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "objc_getMetaClass");
     }
 
-    if (dylib_hint && dylib_hint[0] == '/') {
+    if (dylib_hint && dylib_hint[0] == '/' && strncmp(dylib_hint, "/var/jb/", 8) != 0) {
         void *h = dlopen(dylib_hint, RTLD_LAZY | RTLD_GLOBAL);
         if (h) {
             void *a = dlsym(h, lookup);
@@ -582,6 +680,56 @@ static void *mc_default_darwin_resolver(const char *symbol_name, const char *dyl
 
     void *addr = dlsym(RTLD_DEFAULT, lookup);
     if (addr) return addr;
+
+    /* Try resolving @rpath/, @executable_path/, @loader_path/, or /var/jb/ guest dylibs */
+    if (rctx && dylib_hint && rctx->depth < 3) {
+        char host_dylib[512];
+        if (mc_resolve_guest_dylib_host_path(dylib_hint, host_dylib, sizeof(host_dylib))) {
+            void *h = dlopen(host_dylib, RTLD_LAZY | RTLD_GLOBAL);
+            if (h) {
+                void *a = dlsym(h, lookup);
+                if (a) return a;
+            }
+            /* Fallback: map unsigned guest dylib in-memory and look up its LC_SYMTAB exports */
+            for (uint32_t i = 0; i < rctx->guest_dylib_count; i++) {
+                if (strcmp(rctx->guest_dylibs[i].path, host_dylib) == 0) {
+                    return mc_find_symtab_export(&rctx->guest_dylibs[i], symbol_name);
+                }
+            }
+            if (rctx->guest_dylib_count < MC_MAX_GUEST_DYLIBS) {
+                FILE *f = fopen(host_dylib, "rb");
+                if (f) {
+                    fseek(f, 0, SEEK_END);
+                    long sz = ftell(f);
+                    rewind(f);
+                    if (sz > 32 && sz <= 64L * 1024L * 1024L) {
+                        uint8_t *dbuf = (uint8_t *)malloc((size_t)sz);
+                        if (dbuf && fread(dbuf, 1, (size_t)sz, f) == (size_t)sz) {
+                            mc_guest_dylib_slot_t *slot = &rctx->guest_dylibs[rctx->guest_dylib_count++];
+                            memset(slot, 0, sizeof(*slot));
+                            snprintf(slot->path, sizeof(slot->path), "%s", host_dylib);
+                            slot->raw_buf = dbuf;
+                            slot->raw_len = (size_t)sz;
+                            rctx->depth++;
+                            if (mc_macho_load_image(dbuf, (size_t)sz, true, mc_default_darwin_resolver, rctx, &slot->image) == MC_OK) {
+                                slot->loaded = true;
+                            }
+                            rctx->depth--;
+                            fclose(f);
+                            if (slot->loaded) {
+                                return mc_find_symtab_export(slot, symbol_name);
+                            }
+                        } else {
+                            free(dbuf);
+                            fclose(f);
+                        }
+                    } else {
+                        fclose(f);
+                    }
+                }
+            }
+        }
+    }
 
     /* Fallback for Objective-C class & metaclass references */
     if (rctx && strncmp(lookup, "OBJC_CLASS_$_", 13) == 0 && rctx->objc_get_class_fn) {

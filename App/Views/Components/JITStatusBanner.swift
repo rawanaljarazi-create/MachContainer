@@ -99,18 +99,24 @@ struct JITStatusBanner: View {
             }
 
             if let feedback = activeFeedback, !jitManager.isJITEnabled {
-                HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 6) {
                     Text(feedback)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Spacer()
+                        .fixedSize(horizontal: false, vertical: true)
                     #if canImport(UIKit)
-                    Button("Copy ID") {
-                        UIPasteboard.general.string = Bundle.main.bundleIdentifier ?? "dev.hashem.MachContainer"
-                        copiedNotice = "Copied bundle ID. Open StikDebug / StikJIT and attach to MachContainer."
+                    HStack {
+                        Spacer()
+                        Button {
+                            UIPasteboard.general.string = Bundle.main.bundleIdentifier ?? "dev.hashem.MachContainer"
+                            copiedNotice = "Copied bundle ID. Open StikDebug / StikJIT and attach to MachContainer."
+                        } label: {
+                            Label("Copy Bundle ID", systemImage: "doc.on.doc")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
                     #endif
                 }
             }

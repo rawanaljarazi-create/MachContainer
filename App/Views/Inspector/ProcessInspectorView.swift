@@ -30,10 +30,17 @@ struct ProcessInspectorView: View {
                         let resolved = resolvePath(selectedBinaryPath)
                         controller.inspectBinary(at: resolved)
                     } label: {
-                        Label("Inspect Mach-O", systemImage: "doc.text.magnifyingglass")
-                            .frame(maxWidth: .infinity)
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.text.magnifyingglass")
+                            Text("Inspect")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.regular)
                     .disabled(selectedBinaryPath.trimmingCharacters(in: .whitespaces).isEmpty)
 
                     Button {
@@ -46,14 +53,17 @@ struct ProcessInspectorView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "play.fill")
                                 .foregroundStyle(.white)
-                            Text("Run (StikJIT)")
+                            Text("Run (JIT)")
                                 .foregroundStyle(.white)
                         }
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.blue)
+                    .controlSize(.regular)
                     .disabled(
                         controller.isBusy ||
                         selectedBinaryPath.trimmingCharacters(in: .whitespaces).isEmpty

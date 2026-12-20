@@ -207,6 +207,14 @@ public enum CoreBridge {
         }
 
         let start = ContinuousClock.now
+        let parsedSummary = try inspectMachO(at: path)
+        if parsedSummary.dylibs.contains(where: { $0.contains("UIKit") || $0.contains("SwiftUI") }) {
+            throw CoreBridgeError.coreStatus(
+                MC_ERR_UIKIT_NESTED_MAIN.rawValue,
+                "\(URL(fileURLWithPath: path).lastPathComponent) is a UIKit/SwiftUI .app bundle. Launch it from the Container tab instead of the CLI Process Inspector runner."
+            )
+        }
+        mc_macho_set_search_context(path, nil)
         var loaded = mc_loaded_image_t()
         let loadStatus = binaryData.withUnsafeBytes { raw -> mc_status_t in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
