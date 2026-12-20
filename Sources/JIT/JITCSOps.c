@@ -4,11 +4,34 @@
 #include <unistd.h>
 
 #if defined(__APPLE__)
-#include <pthread.h>
+#include <dlfcn.h>
 #include <sys/types.h>
 
 // Private Darwin syscall wrapper exported by libSystem.B.dylib
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+
+typedef int (*mc_jit_supported_fn)(void);
+typedef void (*mc_jit_protect_fn)(int);
+
+static mc_jit_supported_fn mc_resolve_jit_supported(void) {
+    static mc_jit_supported_fn fn = NULL;
+    static bool resolved = false;
+    if (!resolved) {
+        fn = (mc_jit_supported_fn)dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_supported_np");
+        resolved = true;
+    }
+    return fn;
+}
+
+static mc_jit_protect_fn mc_resolve_jit_protect(void) {
+    static mc_jit_protect_fn fn = NULL;
+    static bool resolved = false;
+    if (!resolved) {
+        fn = (mc_jit_protect_fn)dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
+        resolved = true;
+    }
+    return fn;
+}
 #endif
 
 mc_jit_status_t mc_jit_query_status(void) {
@@ -29,7 +52,8 @@ mc_jit_status_t mc_jit_query_status(void) {
     }
 
 #if defined(__arm64__)
-    status.wx_write_protect_supported = pthread_jit_write_protect_supported_np() != 0;
+    mc_jit_supported_fn sup = mc_resolve_jit_supported();
+    status.wx_write_protect_supported = (sup != NULL) && (sup() != 0);
 #endif
 #else
     status.supported = false;
@@ -41,8 +65,10 @@ mc_jit_status_t mc_jit_query_status(void) {
 
 void mc_jit_set_write_protect(bool enable_exec) {
 #if defined(__APPLE__) && defined(__arm64__)
-    if (pthread_jit_write_protect_supported_np()) {
-        pthread_jit_write_protect_np(enable_exec ? 1 : 0);
+    mc_jit_supported_fn sup = mc_resolve_jit_supported();
+    mc_jit_protect_fn prot = mc_resolve_jit_protect();
+    if (sup != NULL && prot != NULL && sup() != 0) {
+        prot(enable_exec ? 1 : 0);
     }
 #else
     (void)enable_exec;

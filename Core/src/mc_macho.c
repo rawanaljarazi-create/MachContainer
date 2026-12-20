@@ -499,6 +499,24 @@ static mc_status_t apply_dyld_info(
     return MC_OK;
 }
 
+#ifdef __APPLE__
+static void mc_apple_jit_write_protect(int enable_exec) {
+    typedef int (*jit_sup_fn)(void);
+    typedef void (*jit_prot_fn)(int);
+    static jit_sup_fn sup_fn = NULL;
+    static jit_prot_fn prot_fn = NULL;
+    static bool resolved = false;
+    if (!resolved) {
+        sup_fn = (jit_sup_fn)dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_supported_np");
+        prot_fn = (jit_prot_fn)dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
+        resolved = true;
+    }
+    if (sup_fn && prot_fn && sup_fn()) {
+        prot_fn(enable_exec);
+    }
+}
+#endif
+
 mc_status_t mc_macho_load_image(
     const uint8_t *buf,
     size_t len,
@@ -555,7 +573,7 @@ mc_status_t mc_macho_load_image(
     bool jit_write_unlocked = false;
 #ifdef __APPLE__
     if (require_exec_prot) {
-        pthread_jit_write_protect_np(0);
+        mc_apple_jit_write_protect(0);
         jit_write_unlocked = true;
     }
 #endif
@@ -585,7 +603,7 @@ mc_status_t mc_macho_load_image(
 
 #ifdef __APPLE__
     if (jit_write_unlocked) {
-        pthread_jit_write_protect_np(1);
+        mc_apple_jit_write_protect(1);
         jit_write_unlocked = false;
         sys_icache_invalidate(base, total_size);
         out_image->jit_rx_active = true;
@@ -615,7 +633,7 @@ mc_status_t mc_macho_load_image(
 fail:
 #ifdef __APPLE__
     if (jit_write_unlocked) {
-        pthread_jit_write_protect_np(1);
+        mc_apple_jit_write_protect(1);
     }
 #endif
     mc_macho_unload_image(out_image);
