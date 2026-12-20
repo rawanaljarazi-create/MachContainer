@@ -28,7 +28,10 @@ struct RootShellView: View {
             FirstRunBootstrapView(controller: controller)
         } else if horizontalSizeClass == .regular {
             NavigationSplitView {
-                List(ShellTab.allCases, selection: $selectedTab) { tab in
+                List(ShellTab.allCases, selection: Binding<ShellTab?>(
+                    get: { selectedTab },
+                    set: { if let tab = $0 { selectedTab = tab } }
+                )) { tab in
                     Label(tab.rawValue, systemImage: tab.systemImage)
                         .tag(tab)
                 }
