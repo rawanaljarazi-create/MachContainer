@@ -1,6 +1,7 @@
 import Foundation
 import Compression
 import zlib
+import libzstd
 
 public enum BootstrapError: LocalizedError, Sendable {
     case invalidURL(String)
@@ -15,7 +16,7 @@ public enum BootstrapError: LocalizedError, Sendable {
         case .httpFailure(let code, let url):
             return "Upstream server returned HTTP \(code) for \(url)"
         case .unsupportedCompression(let codec):
-            return "Archive uses '\(codec)' compression; link libzstd in Core or provide a .tar.gz/.tar.xz/.deb package."
+            return "Archive uses unsupported '\(codec)' compression; supported codecs are .tar, .gz, .xz/.lzma, and .zst."
         case .decompressionFailed(let detail):
             return "Native decompression failed: \(detail)"
         }
@@ -65,13 +66,16 @@ public actor ProcursusBootstrapEngine {
             let tar = try Self.gunzip(bootstrapData)
             let count = try CoreBridge.extractUncompressedTar(tar, into: containerRoot)
             await onLog(.success, "Decompressed gzip and extracted \(count) Procursus files into /var/jb")
+        } else if bootstrapURL.lastPathComponent.hasSuffix(".tar.zst") || bootstrapURL.lastPathComponent.hasSuffix(".zst") {
+            let tar = try Self.decompressZstd(bootstrapData)
+            let count = try CoreBridge.extractUncompressedTar(tar, into: containerRoot)
+            await onLog(.success, "Decompressed Zstandard (.tar.zst) via libzstd and extracted \(count) Procursus files into /var/jb")
         } else if bootstrapURL.lastPathComponent.hasSuffix(".tar.xz") || bootstrapURL.lastPathComponent.hasSuffix(".tar.lzma") {
             let tar = try Self.decompressAppleCodec(bootstrapData, algorithm: COMPRESSION_LZMA)
             let count = try CoreBridge.extractUncompressedTar(tar, into: containerRoot)
             await onLog(.success, "Decompressed LZMA/XZ and extracted \(count) Procursus files into /var/jb")
         } else {
-            let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(bootstrapData.count), countStyle: .file)
-            await onLog(.warning, "Downloaded \(bootstrapFile.lastPathComponent) (\(sizeStr)) to /var/jb/tmp/bootstrap. Zstd extraction uses libzstd when linked into Core.")
+            throw BootstrapError.unsupportedCompression(bootstrapFile.pathExtension)
         }
 
         // 3. Download & install chosen real upstream package manager (.deb)
@@ -323,6 +327,8 @@ public actor ProcursusBootstrapEngine {
             return data
         case "gzip":
             return try Self.gunzip(data)
+        case "zstd", "zst":
+            return try Self.decompressZstd(data)
         case "xz", "lzma":
             return try Self.decompressAppleCodec(data, algorithm: COMPRESSION_LZMA)
         default:
@@ -385,6 +391,54 @@ public actor ProcursusBootstrapEngine {
             offset = bodyStart + padded
         }
         return nil
+    }
+
+
+    /// Streaming Zstandard decompression via official `facebook/zstd` (`libzstd`) SwiftPM package.
+    private static func decompressZstd(_ data: Data) throws -> Data {
+        guard let dstream = ZSTD_createDStream() else {
+            throw BootstrapError.decompressionFailed("Failed to allocate ZSTD_DStream.")
+        }
+        defer { ZSTD_freeDStream(dstream) }
+
+        let initStatus = ZSTD_initDStream(dstream)
+        if ZSTD_isError(initStatus) != 0 {
+            let reason = String(cString: ZSTD_getErrorName(initStatus))
+            throw BootstrapError.decompressionFailed("ZSTD_initDStream failed: \(reason)")
+        }
+
+        let chunkSize = max(Int(ZSTD_DStreamOutSize()), 65_536)
+        let maxDecompressedBytes = 512 * 1024 * 1024
+        var outChunk = [UInt8](repeating: 0, count: chunkSize)
+        var output = Data()
+
+        try data.withUnsafeBytes { rawIn in
+            guard let inBase = rawIn.baseAddress else { return }
+            var inBuf = ZSTD_inBuffer(src: inBase, size: rawIn.count, pos: 0)
+
+            while inBuf.pos < inBuf.size {
+                let status: Int = outChunk.withUnsafeMutableBytes { rawOut in
+                    var outBuf = ZSTD_outBuffer(dst: rawOut.baseAddress, size: rawOut.count, pos: 0)
+                    let ret = ZSTD_decompressStream(dstream, &outBuf, &inBuf)
+                    if ZSTD_isError(ret) == 0 && outBuf.pos > 0, let dst = rawOut.baseAddress {
+                        output.append(dst.assumingMemoryBound(to: UInt8.self), count: outBuf.pos)
+                    }
+                    return ret
+                }
+                if ZSTD_isError(status) != 0 {
+                    let reason = String(cString: ZSTD_getErrorName(status))
+                    throw BootstrapError.decompressionFailed("Zstandard decode failed: \(reason)")
+                }
+                if output.count > maxDecompressedBytes {
+                    throw BootstrapError.decompressionFailed("Zstandard payload exceeded 512 MB safety cap.")
+                }
+            }
+        }
+
+        guard !output.isEmpty else {
+            throw BootstrapError.decompressionFailed("Zstandard stream produced 0 bytes.")
+        }
+        return output
     }
 
     private static func gunzip(_ input: Data) throws -> Data {

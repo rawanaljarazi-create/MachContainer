@@ -7,7 +7,6 @@
 #include <dlfcn.h>
 #include <sys/types.h>
 
-// Private Darwin syscall wrapper exported by libSystem.B.dylib
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 typedef int (*mc_jit_supported_fn)(void);

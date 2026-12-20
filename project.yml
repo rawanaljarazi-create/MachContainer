@@ -18,6 +18,11 @@ settings:
     GENERATE_INFOPLIST_FILE: false
     CLANG_C_LANGUAGE_STANDARD: c11
 
+packages:
+  zstd:
+    url: https://github.com/facebook/zstd.git
+    from: "1.6.0"
+
 targets:
   MachContainer:
     type: application
@@ -36,6 +41,9 @@ targets:
         excludes:
           - "**/*.md"
       - path: Resources/PrivacyInfo.xcprivacy
+    dependencies:
+      - package: zstd
+        product: libzstd
     info:
       path: Resources/Info.plist
     entitlements:
